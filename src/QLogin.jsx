@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { login } from './api/auth';
 import { User, Lock, Eye, EyeOff, AlertCircle } from 'lucide-react';
+import { AppVersionFooter } from './components/AppVersion';
 
 const QLogin = ({ onLoginSuccess }) => {
     const [user, setUser] = useState('');
@@ -42,7 +43,7 @@ const QLogin = ({ onLoginSuccess }) => {
     };
 
     return (
-        <div className="login-page flex items-center justify-center min-h-screen bg-[#F1F5F9] font-['Inter',_sans-serif]">
+        <div className="login-page flex flex-col items-center min-h-screen bg-[#F1F5F9] font-['Inter',_sans-serif]">
             <style>
                 {`
                     .enterprise-input {
@@ -89,7 +90,7 @@ const QLogin = ({ onLoginSuccess }) => {
                 </div>
             )}
 
-            <div className="w-full flex flex-col items-center px-4">
+            <div className="w-full flex flex-1 flex-col items-center justify-center px-4">
                 <div className="mb-8 text-center">
                     <div className="flex items-center justify-center mb-2">
                         <img src="dist/img/Quickstor logo.png" alt="QuickStor" className="h-20 w-auto object-contain" />
@@ -170,6 +171,9 @@ const QLogin = ({ onLoginSuccess }) => {
                     &copy; {new Date().getFullYear()} QuickStor Systems Inc. All rights reserved.
                 </p>
             </div>
+
+            {/* no API call here (it needs a login): the version remembered from the last session */}
+            <AppVersionFooter cachedOnly className="w-full" />
         </div>
     );
 };

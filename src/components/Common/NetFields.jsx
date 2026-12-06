@@ -25,6 +25,23 @@ export const ipError = (value, { allowHost = false } = {}) => {
     return isValidIPv4(v) ? '' : 'Invalid IP address: use xxx.xxx.xxx.xxx with each part from 0 to 255';
 };
 
+/**
+ * '' when the value is a valid IPv4 address or a valid hostname (or empty), otherwise the message to show.
+ * A value of only digits and dots must be an IPv4 address. A hostname is 1 to 253 characters of labels separated by
+ * dots, optionally followed by one final dot; a label is 1 to 63 letters, digits or '-' and does not start or end
+ * with '-'. Nothing else is allowed (no spaces, '/', '&', '_' ...).
+ */
+export const hostOrIpError = (value) => {
+    const v = String(value ?? '').trim();
+    if (v === '') return '';
+    if (/^[0-9.]+$/.test(v)) return isValidIPv4(v) ? '' : 'Invalid IP address: use xxx.xxx.xxx.xxx with each part from 0 to 255';
+    const label = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+    // one trailing dot (fully qualified name, e.g. pool.ntp.org.) is allowed; the labels before it are checked as usual
+    const name = v.endsWith('.') ? v.slice(0, -1) : v;
+    const ok = name.length <= 253 && name.split('.').every((part) => label.test(part));
+    return ok ? '' : 'Invalid value: use an IPv4 address or a hostname (letters, digits, "-" and ".")';
+};
+
 /** The nearest valid subnet number (8, 16, 24 or 32); default 24 for an empty or unusable value. */
 export const snapSubnet = (value) => {
     const n = Number(value);
@@ -57,10 +74,15 @@ export const IpInput = ({ value, onChange, className = '', allowHost = false, ce
     );
 };
 
-/** Plain <input type="number"> counting 8, 16, 24, 32; an empty or odd value becomes a valid one when the field is left. */
-export const SubnetInput = ({ value, onChange, name, className = '', ...rest }) => {
-    const shown = value === '' || value == null ? DEFAULT_SUBNET : value;
+/**
+ * Plain <input type="number"> counting 8, 16, 24, 32; an empty or odd value becomes a valid one when the field is left.
+ * allowEmpty (off by default): an empty value stays empty, it is shown blank and not filled in when the field is left.
+ */
+export const SubnetInput = ({ value, onChange, name, className = '', allowEmpty = false, ...rest }) => {
+    const empty = value === '' || value == null;
+    const shown = empty ? (allowEmpty ? '' : DEFAULT_SUBNET) : value;
     const settle = () => {
+        if (allowEmpty && empty) return;
         const snapped = snapSubnet(shown);
         if (String(snapped) !== String(value) && onChange) onChange({ target: { name, value: String(snapped), type: 'number' } });
     };

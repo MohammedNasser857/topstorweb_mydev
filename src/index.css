@@ -247,6 +247,12 @@ body {
     display: flex;
 }
 
+/* <main> gets the same reset: keep it a column so the page wrapper (flex-1) pushes the version footer to the bottom */
+.main-content-shell {
+    display: flex;
+    flex-direction: column;
+}
+
 .app-sidebar {
     transition: transform .25s ease, width .25s ease;
 }

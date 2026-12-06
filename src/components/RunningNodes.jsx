@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { configHost, getHostConfig, getAllHostConfigs } from '../api/nodes';
 import ServerNode, { nodeLabel } from './Common/ServerNode';
-import { IpInput, SubnetInput, ipError } from './Common/NetFields';
+import { IpInput, SubnetInput, ipError, hostOrIpError, SUBNET_VALUES } from './Common/NetFields';
 import Button from './Common/Button';
+import { PORT_GROUPS, parsePortList, samePorts, orderPorts, applyGroupSelect, applyGroupUnselect, bondLabels, portGroupToSend } from '../utils/bondRules';
 import { ChevronDown } from 'lucide-react';
 
 const TIMEZONE_OPTIONS = [
@@ -128,26 +129,23 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
         dports: [],
         iports: [],
         cluster: '',
-        mgmtSub: 24,
+        mgmtSub: '',
         tz: '-1',
         tzCity: '',
         tzLabel: '',
         ntp: '',
-        ntpName: '',
-        gw: '',
         dnsname: '',
-        dnssearch: '',
         configured: false
     });
     const [isExpanded, setIsExpanded] = useState(true);
     const [availablePorts, setAvailablePorts] = useState([]);
-    const [bondInfo, setBondInfo] = useState({ bNode: 'bond 1', bCluster: 'bond 2', bData: 'bond 3', bInternet: 'bond 4' });
+    const [bondInfo, setBondInfo] = useState({ bNode: 'bond 1', bCluster: 'bond 2', bData: 'bond 3' });
 
-    const nmportsRef = useRef(null);
-    const cmportsRef = useRef(null);
-    const dportsRef = useRef(null);
-    const iportsRef = useRef(null);
     const tzRef = useRef(null);
+    // The port groups as the select2 handlers must see them (they are bound once, so they must not read stale state).
+    // Fields: nmports = Bond, dports = Data Port, cmports = Cluster Bond (dports/cmports are cluster-wide assignments);
+    // iports is only read (its ports cannot be chosen in these fields) and is never sent.
+    const portsRef = useRef({ nmports: [], cmports: [], dports: [], iports: [] });
 
     const selectedHostListItem = selectedHostName
         ? hosts.find(h => (h.name === selectedHostName || h.alias === selectedHostName))
@@ -168,124 +166,41 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
     // Snapshot of original host data for change-detection on submit
     const [hostConfig, setHostConfig] = useState(null);
 
-    const computeBondInfo = useCallback(() => {
-        const $ = window.$;
-        if (!$ || !$.fn.select2) return;
-
-        const nmVal = ($('#nmports').val() || []).sort().join(',');
-        const cmVal = ($('#cmports').val() || []).sort().join(',');
-        const dVal = ($('#dports').val() || []).sort().join(',');
-        const iVal = ($('#iports').val() || []).sort().join(',');
-
-        let bNode = 'bond 1';
-        let bCluster = (cmVal === nmVal && cmVal !== '') ? 'bond 1' : 'bond 2';
-        let bData;
-        if (dVal === nmVal && dVal !== '') bData = 'bond 1';
-        else if (dVal === cmVal && dVal !== '') bData = 'bond 2';
-        else bData = 'bond 3';
-
-        let bInternet;
-        if (iVal === nmVal && iVal !== '') bInternet = 'bond 1';
-        else if (iVal === cmVal && iVal !== '') bInternet = 'bond 2';
-        else if (iVal === dVal && iVal !== '') bInternet = 'bond 3';
-        else bInternet = 'bond 4';
-
-        setBondInfo({ bNode, bCluster, bData, bInternet });
+    // store new port groups (in the order the ports are offered) and the bond each group ends up in
+    const setPortGroups = useCallback((groups, offered) => {
+        const next = { ...portsRef.current, ...groups };
+        next.cmports = orderPorts(next.cmports, offered);
+        next.dports = orderPorts(next.dports, offered);
+        portsRef.current = next;
+        setFormData(prev => ({ ...prev, nmports: next.nmports, cmports: next.cmports, dports: next.dports }));
+        setBondInfo(bondLabels(next.nmports, next.cmports, next.dports));
     }, []);
 
-    const setupPortExclusivity = useCallback(() => {
+    // The port fields #nmports, #cmports, #dports with the legacy rules (dist/js/QNodes.js updatePortExclusivity):
+    // selecting a port in one field merges every other field that now shares a port with it, removing a port from one
+    // field removes it from the others too.
+    const setupPortSelects = useCallback((offered) => {
         const $ = window.$;
         if (!$ || !$.fn.select2) return;
+        const readAll = () => Object.fromEntries(PORT_GROUPS.map((k) => [k, $(`#${k}`).val() || []]));
+        const writeAll = (next) => PORT_GROUPS.forEach((k) => {
+            const $el = $(`#${k}`);
+            if (!samePorts(next[k], $el.val() || [])) $el.val(next[k]).trigger('change.select2');
+        });
 
-        $('#nmports, #cmports, #dports, #iports').off('select2:select select2:unselect');
-
-        const dataBondBoxes = ['nmports', 'cmports', 'dports'];
-
-        dataBondBoxes.forEach(function (currentId) {
-            $('#' + currentId).on('select2:select', function () {
-                const currentVals = $('#' + currentId).val() || [];
-
-                dataBondBoxes.forEach(function (otherId) {
-                    if (currentId === otherId) return;
-                    const otherVals = $('#' + otherId).val() || [];
-                    const hasOverlap = currentVals.some(p => otherVals.includes(p));
-
-                    if (hasOverlap) {
-                        const union = [...new Set([...currentVals, ...otherVals])];
-                        $('#' + otherId).val(union).trigger('change');
-                        if (union.length !== currentVals.length) {
-                            $('#' + currentId).val(union).trigger('change');
-                        }
-                    }
-                });
-                refreshIportsAvailability();
-                computeBondInfo();
-                syncPortsToReactState();
+        PORT_GROUPS.forEach((key) => {
+            const $el = $(`#${key}`);
+            $el.off('select2:select select2:unselect');
+            $el.on('select2:select', () => {
+                writeAll(applyGroupSelect(key, readAll()));
+                setPortGroups(readAll(), offered);
+            });
+            $el.on('select2:unselect', (e) => {
+                writeAll(applyGroupUnselect(key, readAll(), e.params.data.id));
+                setPortGroups(readAll(), offered);
             });
         });
-
-        dataBondBoxes.forEach(function (currentId) {
-            $('#' + currentId).on('select2:unselect', function (e) {
-                const removedPort = e.params.data.id;
-
-                dataBondBoxes.forEach(function (otherId) {
-                    if (currentId === otherId) return;
-                    const otherVals = $('#' + otherId).val() || [];
-                    if (otherVals.includes(removedPort)) {
-                        const newOtherVals = otherVals.filter(p => p !== removedPort);
-                        $('#' + otherId).val(newOtherVals).trigger('change');
-                    }
-                });
-                refreshIportsAvailability();
-                computeBondInfo();
-                syncPortsToReactState();
-            });
-        });
-
-        $('#iports').on('select2:select select2:unselect', function () {
-            refreshIportsAvailability();
-            computeBondInfo();
-            syncPortsToReactState();
-        });
-
-        refreshIportsAvailability();
-    }, [computeBondInfo]);
-
-    const refreshIportsAvailability = () => {
-        const $ = window.$;
-        if (!$) return;
-
-        const dataPorts = new Set();
-        ['nmports', 'cmports', 'dports'].forEach(id => {
-            ($('#' + id).val() || []).forEach(p => dataPorts.add(p));
-        });
-
-        const iPorts = new Set($('#iports').val() || []);
-
-        $('#iports option').each(function () {
-            const port = $(this).val();
-            $(this).prop('disabled', dataPorts.has(port));
-        });
-
-        ['nmports', 'cmports', 'dports'].forEach(id => {
-            $('#' + id + ' option').each(function () {
-                const port = $(this).val();
-                $(this).prop('disabled', iPorts.has(port));
-            });
-        });
-    };
-
-    const syncPortsToReactState = () => {
-        const $ = window.$;
-        if (!$) return;
-        setFormData(prev => ({
-            ...prev,
-            nmports: $('#nmports').val() || [],
-            cmports: $('#cmports').val() || [],
-            dports: $('#dports').val() || [],
-            iports: $('#iports').val() || [],
-        }));
-    };
+    }, [setPortGroups]);
 
     // Ensure form is blanked for new config entries when a host is selected
     useEffect(() => {
@@ -293,10 +208,11 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
             setFormData({
                 alias: '', ipaddr: '', ipaddrsubnet: 24,
                 nmports: [], cmports: [], dports: [], iports: [],
-                cluster: '', mgmtSub: 24, tz: '-1', tzCity: '', tzLabel: '',
-                ntp: '', ntpName: '', gw: '', dnsname: '', dnssearch: '',
+                cluster: '', mgmtSub: '', tz: '-1', tzCity: '', tzLabel: '',
+                ntp: '', dnsname: '',
                 configured: false
             });
+            portsRef.current = { nmports: [], cmports: [], dports: [], iports: [] };
             setAvailablePorts([]);
             setHostConfig(null);
             return;
@@ -317,17 +233,19 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
             parsedPorts = host.ports;
         }
 
+        // The cluster address comes as "ip/subnet" or as a bare "ip" (no subnet). Only a subnet that is actually there is
+        // taken; otherwise the subnet box starts and stays empty (no default is filled in).
         const hostCluster = host.cluster || host.mgmt || '';
         const hostClusterParts = typeof hostCluster === 'string' ? hostCluster.split('/') : [];
-        const hostClusterSubnet = hostClusterParts.length > 1 ? hostClusterParts[1] : (host.mgmtSub || 24);
+        const hostClusterSubnet = hostClusterParts.length > 1 ? hostClusterParts[1].trim() : '';
 
-        const normalizePortList = (value) => {
-            if (Array.isArray(value)) return value;
-            if (typeof value === 'string' && value.trim() !== '') {
-                return value.split(',').map(p => p.trim()).filter(p => p !== '');
-            }
-            return [];
+        const ports = {
+            nmports: parsePortList(host.nmports),
+            cmports: parsePortList(host.cmports),
+            dports: parsePortList(host.dports || host.dataport),
+            iports: parsePortList(host.iports),
         };
+        portsRef.current = ports;
 
         // Initialize the editable form from the selected host once.
         // Keep live refreshes from wiping in-progress edits.
@@ -339,24 +257,19 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
             // so the box reads as "type a new value" rather than an editable copy.
             ipaddr: '',
             ipaddrsubnet: host.ipaddrsubnet || 24,
-            nmports: normalizePortList(host.nmports),
-            cmports: normalizePortList(host.cmports),
-            dports: normalizePortList(host.dports || host.dataport),
-            iports: normalizePortList(host.iports),
+            ...ports,
             cluster: '',
             mgmtSub: hostClusterSubnet,
             tz: resolveTimezoneValue(host.tz),
             tzCity: '',
             tzLabel: '',
             ntp: '',
-            ntpName: '',
-            gw: '',
             dnsname: '',
-            dnssearch: '',
             configured: host.configured === 'no'
         };
 
         setFormData(newFormData);
+        setBondInfo(bondLabels(ports.nmports, ports.cmports, ports.dports));
         setAvailablePorts(parsedPorts);
         setHostConfig(JSON.parse(JSON.stringify(host)));
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -393,33 +306,39 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
         const $ = window.$;
         if (!$ || !$.fn.select2) return;
 
-        const portData = availablePorts.map(p => ({ id: p, text: p }));
+        // legacy refreshIportsAvailability: a port used by the internet ports cannot be chosen in the port fields
+        const internetPorts = new Set(portsRef.current.iports);
+        const portData = availablePorts.map(p => (internetPorts.has(p)
+            ? { id: p, text: p + ' (Internet ports)', disabled: true }
+            : { id: p, text: p }));
+        // A saved port (Bond, Cluster Bond or Data Port) that this node does not offer is added as a marked choice, so
+        // select2 keeps it selected instead of dropping it (and a legacy merge cannot drop it either); it is sent back
+        // as it was. Nothing is put in its place; the user can remove it.
+        const { nmports: savedNm, cmports: savedCm, dports: savedD } = portsRef.current;
+        [...new Set([...savedNm, ...savedCm, ...savedD])]
+            .filter(p => !availablePorts.includes(p))
+            .forEach(p => portData.push({ id: p, text: p + ' (not available on this node)' }));
 
-        const portIds = ['nmports', 'cmports', 'dports', 'iports'];
-        portIds.forEach(id => {
-            const $el = $('#' + id);
+        const selects = PORT_GROUPS.map((key) => [key, $(`#${key}`)]);
+        selects.forEach(([key, $el]) => {
             try {
                 if ($el.hasClass("select2-hidden-accessible")) {
                     $el.select2('destroy');
                 }
             } catch (e) { /* ignore */ }
             $el.empty();
-            $el.select2({ data: portData, placeholder: 'Select ports', width: '100%', theme: 'bootstrap4' });
+            // each select2 gets its own copy: it adds properties to the data objects
+            $el.select2({ data: portData.map(o => ({ ...o })), placeholder: 'Select ports', width: '100%', theme: 'bootstrap4' });
+            $el.val(portsRef.current[key]).trigger('change.select2');
         });
 
-        $('#nmports').val(formData.nmports).trigger('change.select2');
-        $('#cmports').val(formData.cmports).trigger('change.select2');
-        $('#dports').val(formData.dports).trigger('change.select2');
-        $('#iports').val(formData.iports).trigger('change.select2');
-
-        setupPortExclusivity();
-        computeBondInfo();
+        setupPortSelects(availablePorts);
         $(tzRef.current).val(formData.tz).trigger('change.select2');
 
         return () => {
-            portIds.forEach(id => {
+            selects.forEach(([, $el]) => {
                 try {
-                    const $el = $('#' + id);
+                    $el.off('select2:select select2:unselect');
                     if ($el.hasClass("select2-hidden-accessible")) {
                         $el.select2('destroy');
                     }
@@ -438,10 +357,27 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
         }
     };
 
+    // the applied cluster address: "ip/subnet", or a bare "ip" when the API gave no subnet
+    const appliedClusterParts = String(hostConfig?.cluster || hostConfig?.mgmt || '').split('/');
+    const appliedClusterIp = appliedClusterParts[0].trim();
+    const appliedClusterSub = appliedClusterParts.length > 1 ? appliedClusterParts[1].trim() : '';
+
+    // '' when the cluster subnet is fine, otherwise the message. A new cluster address needs a subnet; none is filled
+    // in for the user. Valid: 8, 16, 24, 32 (the subnet field's values) or the subnet the API gave.
+    const clusterSubnetProblem = (clusterIp, subnet) => {
+        const ip = String(clusterIp ?? '').trim();
+        const sub = String(subnet ?? '').trim();
+        if (ip === '' || ipError(ip) !== '') return '';
+        if (sub === '') return ip !== appliedClusterIp ? 'Choose the subnet for the new cluster address' : '';
+        if (SUBNET_VALUES.includes(Number(sub)) || sub === appliedClusterSub) return '';
+        return `Invalid subnet: use ${SUBNET_VALUES.join(', ')}`;
+    };
+    const clusterSubnetError = clusterSubnetProblem(formData.cluster, formData.mgmtSub);
+
     // any of the address fields holds something that is not a valid address -> Update stays disabled
+    // (NTP: an IPv4 address or a hostname; DNS: an IPv4 address only; a new cluster address needs a subnet)
     const hasNetError = [
-        ipError(formData.ipaddr), ipError(formData.cluster), ipError(formData.gw),
-        ipError(formData.ntp, { allowHost: true }), ipError(formData.dnsname, { allowHost: true }), ipError(formData.dnssearch, { allowHost: true }),
+        ipError(formData.ipaddr), ipError(formData.cluster), clusterSubnetError, hostOrIpError(formData.ntp), ipError(formData.dnsname),
     ].some(Boolean);
 
     const handleSubmit = async (e) => {
@@ -472,25 +408,21 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
         const actIpaddrsubnet = readField('#ipaddrsubnet', formData.ipaddrsubnet);
         const actCluster = readField('#Mgmt', formData.cluster);
         const actMgmtSub = readField('#MgmtSub', formData.mgmtSub);
-        const actNtp = readField('#NTP', formData.ntp);
-        const actNtpName = readField('#NTPname', formData.ntpName);
-        const actGw = readField('#GW', formData.gw);
+        const actNtp = readField('#NTP', formData.ntp).trim();
         const actDnsname = readField('#DNSname', formData.dnsname);
-        const actDnssearch = readField('#DNSsearch', formData.dnssearch);
 
         const netProblem = [
-            ipError(actIpaddr), ipError(actCluster), ipError(actGw),
-            ipError(actNtp, { allowHost: true }), ipError(actDnsname, { allowHost: true }), ipError(actDnssearch, { allowHost: true }),
+            ipError(actIpaddr), ipError(actCluster), clusterSubnetProblem(actCluster, actMgmtSub), hostOrIpError(actNtp), ipError(actDnsname),
         ].find(Boolean);
         if (netProblem) {
             console.warn('Submit aborted:', netProblem);
             return;
         }
 
+        // the port fields: Bond = #nmports, Cluster Bond = #cmports, Data Port = #dports (iports is never sent)
         const currentNmports = $ ? ($('#nmports').val() || []) : formData.nmports;
-        const currentCmports = $ ? ($('#cmports').val() || []) : formData.cmports;
-        const currentDports = $ ? ($('#dports').val() || []) : formData.dports;
-        const currentIports = $ ? ($('#iports').val() || []) : formData.iports;
+        const currentCmports = $ ? ($('#cmports').val() || []) : portsRef.current.cmports;
+        const currentDports = $ ? ($('#dports').val() || []) : portsRef.current.dports;
 
         let tochange = 0;
         const hostsubmit = {};
@@ -515,33 +447,28 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
             }
         }
 
-        // ports
+        // ports (legacy rule: a group is sent when it is not empty and differs from the applied value; iports is never sent)
         const portChecks = [
-            { key: 'nmports', current: currentNmports },
-            { key: 'cmports', current: currentCmports },
-            { key: 'dports', current: currentDports },
-            { key: 'iports', current: currentIports },
+            { key: 'nmports', current: currentNmports, applied: hostConfig.nmports },
+            { key: 'cmports', current: currentCmports, applied: hostConfig.cmports },
+            { key: 'dports', current: currentDports, applied: hostConfig.dports || hostConfig.dataport },
         ];
-        portChecks.forEach(({ key, current }) => {
-            const currentVal = current || [];
-            let configVal = hostConfig[key];
-            if (key === 'dports' && !configVal) configVal = hostConfig.dataport;
-            if (typeof configVal === 'string') {
-                configVal = configVal.split(',').map(s => s.trim());
-            } else if (!Array.isArray(configVal)) {
-                configVal = [];
-            }
-            if (currentVal.length > 0 && JSON.stringify([...currentVal].sort()) !== JSON.stringify([...configVal].sort())) {
-                hostsubmit[key] = currentVal.join(',');
+        portChecks.forEach(({ key, current, applied }) => {
+            const value = portGroupToSend(current || [], applied);
+            if (value !== null) {
+                hostsubmit[key] = value;
                 tochange = 1;
             }
         });
 
-        // cluster
-        const currentCluster = actCluster + '/' + actMgmtSub;
-        if (actCluster.length > 3 && !actCluster.includes('_') && currentCluster !== hostConfig.cluster) {
-            hostsubmit.cluster = currentCluster;
-            tochange = 1;
+        // cluster: sent as "ip/subnet" when the address or the subnet differs from the applied one. The subnet is never
+        // filled in: a new address without a subnet was stopped above; the same address with an empty subnet is not sent.
+        if (actCluster.length > 3 && !actCluster.includes('_')) {
+            const clusterSub = actMgmtSub.trim();
+            if (clusterSub !== '' && (actCluster !== appliedClusterIp || clusterSub !== appliedClusterSub)) {
+                hostsubmit.cluster = actCluster + '/' + clusterSub;
+                tochange = 1;
+            }
         }
 
         // timezone
@@ -564,32 +491,17 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
             }
         }
 
-        // ntp (IP)
-        if (actNtp.length > 3 && !actNtp.includes('_') && actNtp !== hostConfig.ntp) {
+        // ntp: one field, any valid IPv4 address or hostname (validated above; no minimum length)
+        if (actNtp !== '' && actNtp !== hostConfig.ntp) {
             hostsubmit.ntp = actNtp;
             tochange = 1;
         }
-        // ntp (name)
-        if (actNtpName.length > 3 && !looksLikeMaskPlaceholder(actNtpName) && actNtpName !== hostConfig.ntp) {
-            hostsubmit.ntp = actNtpName;
-            tochange = 1;
-        }
 
-        // gateway
-        if (actGw.length > 3 && !actGw.includes('_') && actGw !== hostConfig.gw) {
-            hostsubmit.gw = actGw;
-            tochange = 1;
-        }
-
-        // DNS
+        // DNS (IPv4 only). The backend reads dnssearch whenever dnsname is sent (Hostconfig.config), and an empty
+        // dnssearch keeps the applied search domain, so it is sent empty: the Search field is gone, its value is kept.
         if (actDnsname.length > 3 && !actDnsname.includes('_') && actDnsname !== (hostConfig.dnsname || '')) {
             hostsubmit.dnsname = actDnsname;
-            hostsubmit.dnssearch = actDnssearch;
-            tochange = 1;
-        }
-        if (actDnssearch.length > 3 && !looksLikeMaskPlaceholder(actDnssearch) && actDnssearch !== (hostConfig.dnssearch || '')) {
-            hostsubmit.dnssearch = actDnssearch;
-            hostsubmit.dnsname = actDnsname;
+            hostsubmit.dnssearch = '';
             tochange = 1;
         }
 
@@ -627,6 +539,61 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
     const displayName = (alias) => {
         const val = String(alias || '').trim();
         return /^_\d+$/.test(val) ? `Node${val}` : val;
+    };
+
+    const badgeClass = 'px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]';
+    // NTP / DNS values (host names) are shown exactly as stored, not upper-cased
+    const badgeValueClass = 'px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold tracking-wide truncate max-w-[11rem]';
+    const badgeInvalidClass = 'px-2 py-0.5 rounded-full bg-warning-50 text-warning-700 text-[10px] font-bold tracking-wide truncate max-w-[11rem]';
+    const inputClass = 'border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes';
+
+    const ntpError = hostOrIpError(formData.ntp);
+
+    // saved ports this node does not offer (kept, see the select2 setup)
+    const unavailablePorts = (list) => list.filter(p => !availablePorts.includes(p));
+
+    // the applied DNS server is shown as it is; when it is not an IPv4 address (allowed before) it is marked, never replaced
+    const appliedDns = selectedHost ? displayValue(hostConfig?.dnsname) : 'not set';
+    const dnsAppliedInvalid = appliedDns !== 'not set' && ipError(appliedDns) !== '';
+
+    // legacy submit rule: an emptied port field is not sent, so its saved ports stay; say so under the field
+    const emptiedNote = (current, applied) => {
+        const appliedList = parsePortList(applied);
+        return selectedHost && current.length === 0 && appliedList.length > 0
+            ? `Empty fields are not sent: the saved ports (${parsePortDisplay(appliedList)}) stay.`
+            : '';
+    };
+
+    // one port field (select2 multi-select). Bond = nmports; Data Port = dports and Cluster Bond = cmports, which are
+    // cluster-wide assignments and are marked as such.
+    const renderPortField = ({ key, label, applied, bond, bondId, clusterWide }) => {
+        const unavailable = unavailablePorts(formData[key]);
+        const emptied = hostConfig ? emptiedNote(formData[key], applied) : '';
+        return (
+            <div className="space-y-2 w-72">
+                <div className="flex items-center justify-between gap-3">
+                    <span className="flex items-center gap-2 min-w-0">
+                        <label htmlFor={key} className="text-sm font-semibold text-gray-700 whitespace-nowrap">{label}</label>
+                        {clusterWide && (
+                            <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 text-[10px] font-semibold uppercase tracking-wide whitespace-nowrap" title="Cluster-wide assignment, not a per-node setting">Cluster-wide</span>
+                        )}
+                    </span>
+                    <span className="flex items-center gap-2 min-w-0">
+                        <span id={`c${bondId}`} className={badgeClass}>{selectedHost ? (parsePortDisplay(applied) || 'not set') : 'select a node...'}</span>
+                        <span id={`b${bondId}`} className={`${badgeClass} shrink-0`}>{bond}</span>
+                    </span>
+                </div>
+                {/* own wrapper: select2 adds its markup next to the <select>, away from the React-rendered notes */}
+                <div className="w-full">
+                    <select className="select2 multiple w-full runningnodes" multiple="multiple" id={key} name={key} data-placeholder="Select ports" disabled={!selectedHost}>
+                    </select>
+                </div>
+                {selectedHost && unavailable.length > 0 && (
+                    <p id={`${key}Unavailable`} className="text-[11px] font-medium leading-snug text-warning-700">Saved ports not available on this node: {parsePortDisplay(unavailable)}. They are kept unless you remove them.</p>
+                )}
+                {emptied && <p id={`${key}Emptied`} className="text-[11px] font-medium leading-snug text-warning-700">{emptied}</p>}
+            </div>
+        );
     };
 
     return (
@@ -678,227 +645,164 @@ const RunningNodes = ({ hosts, allHosts, selectedHostName, onSelect, onRefresh }
                     <div className="p-6" id="runninghosts">
                         <form onSubmit={handleSubmit} className="space-y-6 hostform">
 
-                            {/* Node Name + Node Address + Data Ports + Cluster Address + Time Zone + NTP Server + DNS Server + Search + Gateway — one shared 3-column grid so every row's field widths line up */}
-                            <div className="grid grid-cols-[auto_auto_1fr] gap-x-6 gap-y-6 items-start">
-                            <div className="space-y-2 w-fit">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Node Name</label>
-                                    <span id="cBoxName" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayName(hostConfig?.alias) : 'select a node...'}</span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <input
-                                        type="text"
-                                        className="w-56 px-3 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="BoxName"
-                                        name="alias"
-                                        value={formData.alias}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                        placeholder={(selectedHost && displayName(hostConfig?.alias)) || 'Node Name'}
-                                    />
-                                </div>
-                            </div>
-
-                            {/* Node Address */}
-                            <div className="flex flex-nowrap items-start gap-3 col-span-2">
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Node Address</label>
-                                        <span id="cIPAddress" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? (hostConfig?.ipaddr ? `${displayValue(hostConfig.ipaddr)}/${hostConfig.ipaddrsubnet || '24'}` : 'not set') : 'select a node...'}</span>
+                            {/* Node Specifications: Node Name, Node Address, Bond, Data Port, Cluster Bond */}
+                            <section className="space-y-4">
+                                <h4 className="text-xs font-bold uppercase tracking-wide text-gray-500">Node Specifications</h4>
+                                <div className="flex flex-wrap items-start gap-x-6 gap-y-6">
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="BoxName" className="text-sm font-semibold text-gray-700 whitespace-nowrap">Node Name</label>
+                                            <span id="cBoxName" className={badgeClass}>{selectedHost ? displayName(hostConfig?.alias) : 'select a node...'}</span>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            className={`w-56 px-3 py-2 ${inputClass}`}
+                                            id="BoxName"
+                                            name="alias"
+                                            value={formData.alias}
+                                            onChange={handleChange}
+                                            disabled={!selectedHost}
+                                            placeholder={(selectedHost && displayName(hostConfig?.alias)) || 'Node Name'}
+                                        />
                                     </div>
-                                    <div className="flex items-center gap-2 flex-nowrap">
+
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="IPAddress" className="text-sm font-semibold text-gray-700 whitespace-nowrap">Node Address</label>
+                                            <span id="cIPAddress" className={badgeClass}>{selectedHost ? (hostConfig?.ipaddr ? `${displayValue(hostConfig.ipaddr)}/${hostConfig.ipaddrsubnet || '24'}` : 'not set') : 'select a node...'}</span>
+                                        </div>
+                                        <div className="flex items-center gap-2 flex-nowrap">
+                                            <IpInput
+                                                className={`w-36 shrink-0 px-2 py-2 ${inputClass}`}
+                                                id="IPAddress"
+                                                name="ipaddr"
+                                                value={formData.ipaddr}
+                                                onChange={handleChange}
+                                                disabled={!selectedHost}
+                                            />
+                                            <SubnetInput
+                                                className={`w-16 shrink-0 px-2 py-2 ${inputClass}`}
+                                                id="ipaddrsubnet"
+                                                name="ipaddrsubnet"
+                                                value={formData.ipaddrsubnet}
+                                                onChange={handleChange}
+                                                disabled={!selectedHost}
+                                            />
+                                        </div>
+                                    </div>
+
+                                    {/* Bond = nmports ("bond 1"); Data Port = dports and Cluster Bond = cmports (cluster-wide) */}
+                                    {renderPortField({ key: 'nmports', label: 'Bond', applied: hostConfig?.nmports, bond: bondInfo.bNode, bondId: 'Node' })}
+                                    {renderPortField({ key: 'dports', label: 'Data Port', applied: hostConfig?.dports || hostConfig?.dataport, bond: bondInfo.bData, bondId: 'Data', clusterWide: true })}
+                                    {renderPortField({ key: 'cmports', label: 'Cluster Bond', applied: hostConfig?.cmports, bond: bondInfo.bCluster, bondId: 'Cluster', clusterWide: true })}
+                                </div>
+                            </section>
+
+                            {/* Common Cluster Specifications: Cluster Address, Time Zone, NTP Server, DNS Server */}
+                            <section className="space-y-4 border-t border-gray-100 pt-6">
+                                <div>
+                                    <h4 className="text-base font-bold text-gray-900">Common Cluster Specifications</h4>
+                                    <p className="mt-1 text-[11px] text-gray-500">These settings apply to all nodes of the cluster.</p>
+                                </div>
+                                <div className="flex flex-wrap items-start gap-x-6 gap-y-6">
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="Mgmt" className="text-sm font-semibold text-gray-700 whitespace-nowrap">Cluster Address</label>
+                                            <span id="cMgmt" className={badgeClass}>{selectedHost ? displayValue(hostConfig?.cluster) : 'select a node...'}</span>
+                                        </div>
+                                        <div className="flex items-center gap-2 flex-nowrap">
+                                            <IpInput
+                                                className={`w-36 shrink-0 px-2 py-2 ${inputClass}`}
+                                                id="Mgmt"
+                                                name="cluster"
+                                                value={formData.cluster}
+                                                onChange={handleChange}
+                                                disabled={!selectedHost}
+                                            />
+                                            <SubnetInput
+                                                allowEmpty
+                                                placeholder="/?"
+                                                title={clusterSubnetError || undefined}
+                                                aria-invalid={clusterSubnetError ? 'true' : undefined}
+                                                className={`w-16 shrink-0 px-2 py-2 ${inputClass} ${clusterSubnetError ? '!border-danger-500 focus:!border-danger-600 focus:!ring-danger-100' : ''}`}
+                                                id="MgmtSub"
+                                                name="mgmtSub"
+                                                value={formData.mgmtSub}
+                                                onChange={handleChange}
+                                                disabled={!selectedHost}
+                                            />
+                                        </div>
+                                        {clusterSubnetError ? <p id="clusterSubnetError" className="mt-0.5 max-w-[14rem] text-[11px] font-medium leading-tight text-danger-600">{clusterSubnetError}</p> : null}
+                                    </div>
+
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="TZ" className="text-sm font-semibold text-gray-700 whitespace-nowrap">Time Zone</label>
+                                            <span id="cTZ" className={badgeClass}>{selectedHost ? displayTZ(hostConfig?.tz) : 'select a node...'}</span>
+                                        </div>
+                                        <div className="w-56 shrink-0">
+                                            <select ref={tzRef} className="select2 w-full runningnodes" id="TZ" name="tz" disabled={!selectedHost}>
+                                                {TIMEZONE_OPTIONS.map(opt => (
+                                                    <option
+                                                        key={opt.timeZoneId}
+                                                        value={opt.timeZoneId}
+                                                        data-city={opt.city}
+                                                        data-gmt={opt.value}
+                                                    >
+                                                        {opt.label}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="NTP" className="text-sm font-semibold text-gray-700 whitespace-nowrap">NTP Server</label>
+                                            <span id="cNTP" className={badgeValueClass}>{selectedHost ? displayValue(hostConfig?.ntp) : 'select a node...'}</span>
+                                        </div>
+                                        <div className="w-56">
+                                            <input
+                                                type="text"
+                                                autoComplete="off"
+                                                spellCheck={false}
+                                                placeholder="IP address or hostname"
+                                                title={ntpError || undefined}
+                                                aria-invalid={ntpError ? 'true' : undefined}
+                                                className={`w-56 px-2 py-2 ${inputClass} ${ntpError ? '!border-danger-500 focus:!border-danger-600 focus:!ring-danger-100' : ''}`}
+                                                id="NTP"
+                                                name="ntp"
+                                                value={formData.ntp}
+                                                onChange={handleChange}
+                                                disabled={!selectedHost}
+                                            />
+                                            {ntpError ? <p className="mt-0.5 text-[11px] font-medium leading-tight text-danger-600">{ntpError}</p> : null}
+                                        </div>
+                                    </div>
+
+                                    <div className="space-y-2 w-fit">
+                                        <div className="flex items-center justify-between gap-3">
+                                            <label htmlFor="DNSname" className="text-sm font-semibold text-gray-700 whitespace-nowrap">DNS Server</label>
+                                            <span id="cDNS" className={dnsAppliedInvalid ? badgeInvalidClass : badgeValueClass} title={dnsAppliedInvalid ? 'Not an IPv4 address' : undefined}>{selectedHost ? displayValue(hostConfig?.dnsname) : 'select a node...'}</span>
+                                        </div>
                                         <IpInput
-                                            className="w-36 shrink-0 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                            id="IPAddress"
-                                            name="ipaddr"
-                                            value={formData.ipaddr}
+                                            center={false}
+                                            wrapperClassName="w-56"
+                                            className={`w-56 px-2 py-2 ${inputClass}`}
+                                            id="DNSname"
+                                            name="dnsname"
+                                            value={formData.dnsname}
                                             onChange={handleChange}
                                             disabled={!selectedHost}
                                         />
-                                        <SubnetInput
-                                            className="w-16 shrink-0 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                            id="ipaddrsubnet"
-                                            name="ipaddrsubnet"
-                                            value={formData.ipaddrsubnet}
-                                            onChange={handleChange}
-                                            disabled={!selectedHost}
-                                        />
+                                        {dnsAppliedInvalid && (
+                                            <p id="dnsAppliedInvalid" className="max-w-[14rem] text-[11px] font-medium leading-tight text-warning-700">
+                                                The current value is not an IPv4 address. It stays as it is unless you enter an IPv4 address here.
+                                            </p>
+                                        )}
                                     </div>
                                 </div>
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-end gap-3">
-                                        <span id="bNode" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0">{bondInfo.bNode}</span>
-                                    </div>
-                                    <div className="w-72 shrink-0">
-                                        <select ref={nmportsRef} className="select2 multiple w-full runningnodes" multiple="multiple" id="nmports" name="nmports" data-placeholder="Select ports" disabled={!selectedHost}>
-                                        </select>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="space-y-2 w-fit">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Data Ports</label>
-                                    <span className="flex items-center gap-2 min-w-0">
-                                        <span id="dataPorts" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? (parsePortDisplay(selectedHost.dports || selectedHost.dataport) || 'not set') : 'select a node...'}</span>
-                                        <span id="bData" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0">{bondInfo.bData}</span>
-                                    </span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <div className="w-56">
-                                        <select ref={dportsRef} className="select2 multiple w-full runningnodes" multiple="multiple" id="dports" name="dports" data-placeholder="Select ports" disabled={!selectedHost}>
-                                        </select>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="flex flex-nowrap items-start gap-3 col-span-2">
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Cluster Address</label>
-                                        <span id="cMgmt" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.cluster) : 'select a node...'}</span>
-                                    </div>
-                                    <div className="flex items-center gap-2 flex-nowrap">
-                                        <IpInput
-                                            className="w-36 shrink-0 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                            id="Mgmt"
-                                            name="cluster"
-                                            value={formData.cluster}
-                                            onChange={handleChange}
-                                            disabled={!selectedHost}
-                                        />
-                                        <SubnetInput
-                                            className="w-16 shrink-0 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                            id="MgmtSub"
-                                            name="mgmtSub"
-                                            value={formData.mgmtSub}
-                                            onChange={handleChange}
-                                            disabled={!selectedHost}
-                                        />
-                                    </div>
-                                </div>
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-end gap-3">
-                                        <span id="bCluster" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide whitespace-nowrap shrink-0">{bondInfo.bCluster}</span>
-                                    </div>
-                                    <div className="w-72 shrink-0">
-                                        <select ref={cmportsRef} className="select2 multiple w-full runningnodes" multiple="multiple" id="cmports" name="cmports" data-placeholder="Select ports" disabled={!selectedHost}>
-                                        </select>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="space-y-2 w-fit">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Time Zone</label>
-                                    <span id="cTZ" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayTZ(hostConfig?.tz) : 'select a node...'}</span>
-                                </div>
-                                <div className="flex items-center gap-2 flex-nowrap">
-                                    <div className="w-56 shrink-0">
-                                        <select ref={tzRef} className="select2 w-full runningnodes" id="TZ" name="tz" disabled={!selectedHost}>
-                                            {TIMEZONE_OPTIONS.map(opt => (
-                                                <option
-                                                    key={opt.timeZoneId}
-                                                    value={opt.timeZoneId}
-                                                    data-city={opt.city}
-                                                    data-gmt={opt.value}
-                                                >
-                                                    {opt.label}
-                                                </option>
-                                            ))}
-                                        </select>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="flex flex-nowrap items-start gap-3 col-span-2">
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">NTP Server</label>
-                                        <span id="cNTP" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.ntp) : 'select a node...'}</span>
-                                    </div>
-                                    <IpInput allowHost center={false}
-                                        placeholder={(selectedHost && displayValue(hostConfig?.ntp)) || 'not set'}
-                                        className="w-56 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="NTP"
-                                        name="ntp"
-                                        value={formData.ntp}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                    />
-                                </div>
-                                <div className="space-y-2 w-fit">
-                                    <div className="flex items-center justify-between gap-3">
-                                        <label className="text-xs text-gray-500 whitespace-nowrap">Name</label>
-                                        <span id="cNTPName" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.ntpName) : 'select a node...'}</span>
-                                    </div>
-                                    <input
-                                        type="text"
-                                        placeholder={(selectedHost && displayValue(hostConfig?.ntpName)) || 'not set'}
-                                        className="w-56 px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="NTPname"
-                                        name="ntpName"
-                                        value={formData.ntpName}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                    />
-                                </div>
-                            </div>
-
-                            {/* DNS Server + Search + Gateway/router */}
-                            <div className="space-y-2 w-fit">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">DNS Server</label>
-                                    <span id="cDNS" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.dnsname) : 'select a node...'}</span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <IpInput allowHost center={false}
-                                        placeholder={(selectedHost && displayValue(hostConfig?.dnsname)) || 'not set'}
-                                        className="w-56 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="DNSname"
-                                        name="dnsname"
-                                        value={formData.dnsname}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                    />
-                                </div>
-                            </div>
-
-                            <div className="space-y-2 w-fit">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-xs text-gray-500 whitespace-nowrap">Search</label>
-                                    <span id="cDNSSearch" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.dnssearch) : 'select a node...'}</span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <IpInput allowHost center={false}
-                                        placeholder={(selectedHost && displayValue(hostConfig?.dnssearch)) || 'not set'}
-                                        className="w-56 px-4 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="DNSsearch"
-                                        name="dnssearch"
-                                        value={formData.dnssearch}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                    />
-                                </div>
-                            </div>
-
-                            <div className="space-y-2 w-fit -ml-3">
-                                <div className="flex items-center justify-between gap-3">
-                                    <label className="text-sm font-semibold text-gray-700 whitespace-nowrap">Gateway/router</label>
-                                    <span id="cGW" className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold uppercase tracking-wide truncate max-w-[11rem]">{selectedHost ? displayValue(hostConfig?.gw) : 'select a node...'}</span>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-3">
-                                    <IpInput
-                                        className="w-56 px-2 py-2 border border-gray-200 rounded-lg focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all outline-none text-gray-700 disabled:bg-gray-50 disabled:text-gray-400 runningnodes"
-                                        id="GW"
-                                        name="gw"
-                                        value={formData.gw}
-                                        onChange={handleChange}
-                                        disabled={!selectedHost}
-                                    />
-                                </div>
-                            </div>
-                            </div>
+                            </section>
 
                             {/* Actions */}
                             <div className="pt-6 flex flex-col sm:flex-row gap-4 justify-between items-center border-t border-gray-100 mt-6">
