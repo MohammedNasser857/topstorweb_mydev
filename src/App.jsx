@@ -21,7 +21,7 @@ import QLogin from './QLogin';
 import Navbar from './components/Navbar';
 import Sidebar from './components/Sidebar';
 import NotificationPoller from './components/NotificationPoller';
-import AppVersion from './components/AppVersion';
+import { AppVersionFooter } from './components/AppVersion';
 import TestWizard from './testWizard/TestWizard';
 import { validateToken } from './api/auth';
 import { fetchUserList } from './api/users';
@@ -185,9 +185,11 @@ function App() {
 
                 <Sidebar hasPriv={hasPriv} />
 
-                <main className="main-content-shell min-w-0 flex-1 lg:ml-[260px]">
+                <main className="main-content-shell min-w-0 flex-1 lg:ml-[260px] flex flex-col">
                     <Navbar sectionTitle={getSectionTitle(view)} />
 
+                    {/* the page fills the free height, so the version line below stays at the bottom of the screen */}
+                    <div className="min-w-0 flex-1">
                     {view === 'users' && hasPriv('Box_Users') && <QUsers />}
                     {view === 'groups' && hasPriv('Box_Users') && <QGroups />}
                     {view === 'logs' && hasPriv('Logs') && <QLogs />}
@@ -206,25 +208,9 @@ function App() {
                     {view === 'sender' && hasPriv('Senders') && <QSender />}
                     {view === 'received' && hasPriv('Replication') && <QReceived />}
                     {view === 'nodes' && hasPriv('Cluster') && <QNodes />}
+                    </div>
 
-                    <footer className="px-4 pb-6 pt-2">
-                        <div className="overflow-hidden rounded-lg border border-border bg-surface shadow-sm">
-                            <div className="overflow-x-auto">
-                                <table className="min-w-full text-left text-sm">
-                                    <thead>
-                                        <tr className="border-b border-border bg-surface-muted text-gray-500">
-                                            <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">Task</th>
-                                            <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">Node</th>
-                                            <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">Progress</th>
-                                            <th className="px-4 py-3 text-xs font-semibold uppercase tracking-wide">Label</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody id="tasktable"></tbody>
-                                </table>
-                            </div>
-                        </div>
-                    </footer>
-                    <div className="px-4 pb-3 text-right text-[11px] text-gray-500 select-none"><AppVersion /></div>
+                    <AppVersionFooter />
                 </main>
                 </div>
             <TestWizard />

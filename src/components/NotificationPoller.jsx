@@ -90,28 +90,6 @@ const NotificationPoller = () => {
         } catch (e) { /* keep the previous count */ }
     };
 
-    const updateTasksTable = (requests) => {
-        const tbody = document.getElementById('tasktable');
-        if (!tbody || !requests) return;
-        const rows = Object.entries(requests)
-            .flatMap(([task, hosts]) =>
-                Object.entries(hosts).map(([host, status]) => {
-                    const done = status === 'done';
-                    const label = done
-                        ? '<span class="badge badge-success">done</span>'
-                        : '<span class="badge badge-warning">active</span>';
-                    return `<tr>
-                        <td class="text-xs">${task}</td>
-                        <td class="text-xs">${host}</td>
-                        <td class="text-xs">${status}</td>
-                        <td>${label}</td>
-                    </tr>`;
-                })
-            )
-            .join('');
-        tbody.innerHTML = rows;
-    };
-
     const poll = useCallback(async () => {
         try {
             const res = await fetchNotification();
@@ -120,7 +98,6 @@ const NotificationPoller = () => {
 
             if (pollCount.current++ % 3 === 0) await refreshActiveCount();
             if (notif.isinsync !== undefined) updateSyncStatus(notif.isinsync);
-            if (notif.requests) updateTasksTable(notif.requests);
 
             // Only show toast when a new notification arrives (dedup by time + msgcode)
             if (!notif.msgbody) return;

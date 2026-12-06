@@ -54,7 +54,10 @@ const columnWidths = (editing) => {
     return { name: 13, target: 12, address: 15, quota: 10, password: 7, actions: 6 };
 };
 
-const UserList = ({ users, groups, onChangePassword, onSubmit, queueStatus }) => {
+const UserList = ({ users: allUsers, groups, onChangePassword, onSubmit, queueStatus }) => {
+    // the built-in admin account is not listed here; everything below (search, sort, selection, counts) works on the list
+    // without it. The parent keeps the complete list for its own checks (duplicate names, used addresses).
+    const users = React.useMemo(() => allUsers.filter((user) => user.name !== 'admin'), [allUsers]);
     const [query, setQuery] = React.useState('');
     const { sort, toggle } = useSort();
     // the selected users (by name). Filter first, then "select all" selects what the filter shows.
